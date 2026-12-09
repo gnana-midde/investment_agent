@@ -89,12 +89,24 @@ async def call_tool(name: str, arguments: dict) -> list[mtypes.TextContent | mty
     return await dispatch_tool(name, arguments)
 
 
+def _preload_native_modules() -> None:
+    """Import SciPy (through empyrical) before the stdio transport starts.
+
+    The transport reads stdin on a worker thread. On Windows, loading SciPy's BLAS
+    extension while that read is pending never returns, so the first
+    portfolio_risk call (the only tool that imports empyrical) hung the server.
+    Loaded here, before anything reads stdin, it imports normally.
+    """
+    import empyrical  # noqa: F401
+
+
 async def _main():
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())
 
 
 def main():
+    _preload_native_modules()
     asyncio.run(_main())
 
 

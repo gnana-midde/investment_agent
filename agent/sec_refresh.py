@@ -43,6 +43,11 @@ from .sec import INCOME_STATEMENT, UA, ticker_map
 
 URL = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
 ZIP = DATA / "sec" / "companyfacts.zip"
+# Which archive the bytes in ZIP came from (its ETag, else Last-Modified). The SEC
+# replaces the archive nightly, so a partial file may only be resumed against the
+# same version; appending a newer archive's tail to it yields a zip whose central
+# directory lists files its body does not hold.
+ZIP_SOURCE = DATA / "sec" / "companyfacts.zip.source"
 RAW = DATA / "sec" / "_universe_raw.pkl"
 # The dataset mirrors the data directory, so a hosted server downloads these to
 # exactly where it would have built them.
@@ -128,6 +133,13 @@ def download(progress=lambda msg: None, chunk_mb: int = 4, max_attempts: int = 4
     if remote.get("error"):
         raise RuntimeError(f"sec.gov unreachable: {remote['error']}")
     total = remote.get("content_length", 0)
+    version = remote.get("etag") or remote.get("last_modified") or ""
+    on_disk = ZIP_SOURCE.read_text(encoding="utf-8").strip() if ZIP_SOURCE.exists() else ""
+    if ZIP.exists() and (not version or on_disk != version):
+        progress("archive on disk is from an earlier SEC build; downloading afresh")
+        ZIP.unlink()
+        RAW.unlink(missing_ok=True)
+    ZIP_SOURCE.write_text(version, encoding="utf-8")
     have = ZIP.stat().st_size if ZIP.exists() else 0
     if total and have == total and _zip_ok():
         progress(f"archive already on disk and complete ({_human(total)}); skipping download")
@@ -144,6 +156,10 @@ def download(progress=lambda msg: None, chunk_mb: int = 4, max_attempts: int = 4
         headers = dict(UA)
         if have:
             headers["Range"] = f"bytes={have}-"
+            if version:
+                # If the SEC swaps the archive mid-download, this makes the server
+                # send the whole new file (200) instead of a slice of it (206).
+                headers["If-Range"] = version
         try:
             with requests.get(URL, headers=headers, stream=True, timeout=120) as r:
                 if have and r.status_code not in (206, 416):
@@ -281,14 +297,20 @@ def row_for(facts: dict) -> dict | None:
 
 
 def parse_archive(progress=lambda msg: None) -> tuple[pd.DataFrame, int, int]:
-    rows, skipped = [], 0
+    rows, skipped, unreadable = [], 0, 0
     with zipfile.ZipFile(ZIP) as z:
         names = [n for n in z.namelist() if n.endswith(".json")]
         total = len(names)
         progress(f"parsing {total:,} filers")
         for i, n in enumerate(names, 1):
             try:
-                r = row_for(json.loads(z.read(n)))
+                facts = json.loads(z.read(n))
+            except Exception:
+                unreadable += 1
+                skipped += 1
+                continue
+            try:
+                r = row_for(facts)
             except Exception:
                 r = None
             if r:
@@ -297,6 +319,13 @@ def parse_archive(progress=lambda msg: None) -> tuple[pd.DataFrame, int, int]:
                 skipped += 1
             if i % 2500 == 0:
                 progress(f"parsed {i:,}/{total:,} filers, kept {len(rows):,}")
+    # A healthy archive reads cleanly. Many unreadable members mean a damaged
+    # download, and a table built from it would silently drop most companies.
+    if total and unreadable > max(50, total // 100):
+        ZIP.unlink(missing_ok=True)
+        raise RuntimeError(f"{unreadable:,} of {total:,} filer files in the archive could not "
+                           "be read, so the download is damaged; it was deleted and the next "
+                           "refresh downloads it again")
     df = pd.DataFrame(rows)
     RAW.parent.mkdir(parents=True, exist_ok=True)
     df.to_pickle(RAW)                    # checkpoint: the parse is the slow part
