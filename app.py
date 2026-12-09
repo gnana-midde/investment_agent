@@ -1,22 +1,48 @@
-"""Gradio entry point: serves the investment research tools over MCP.
+"""Gradio entry point: a browser chat plus the research tools served over MCP.
 
 Runs locally (`python app.py`) or as a Hugging Face Space. Every tool reads live
 sources (SEC EDGAR, Yahoo Finance); a Space can additionally persist the screening
-table to a private dataset (see agent/hf_runtime.py).
+table to a private dataset (see agent/hf_runtime.py). On a Space the page also
+carries a chat in which an open-weight model answers questions with those tools
+(see agent/web_chat.py).
 """
 from __future__ import annotations
 
 import os
+import traceback
 from typing import Any
 
+ON_SPACE = bool(os.getenv("SPACE_ID"))
+
 # This must be set before importing agent.config through agent.mcp_server.
-if os.getenv("SPACE_ID"):
+if ON_SPACE:
     # A Space's app directory is not the place for caches; /tmp is disposable storage.
     os.environ.setdefault("INVESTMENT_AGENT_DATA_DIR", "/tmp/investment_agent/data")
+    # ZeroGPU patches torch when `spaces` is imported, so it has to come first.
+    import spaces
 
 import gradio as gr  # noqa: E402
 
 from agent.mcp_server import dispatch_tool, tool_descriptors  # noqa: E402
+
+# The chat loads a model onto the GPU, so it is on by default only on a Space.
+# A failure to load it must not take the MCP tools down with it.
+web_chat = None
+if os.getenv("INVESTMENT_AGENT_CHAT", "1" if ON_SPACE else "0") == "1":
+    try:
+        from agent import web_chat
+    except Exception:
+        print("[chat] disabled: the chat model failed to load", flush=True)
+        traceback.print_exc()
+        web_chat = None
+
+if ON_SPACE and web_chat is None:
+    # ZeroGPU will not start an app that has no @spaces.GPU function. Without the
+    # chat nothing needs a GPU, so this one exists only to satisfy that check: it is
+    # never called and uses no GPU quota.
+    @spaces.GPU(duration=1)
+    def _zerogpu_placeholder() -> None:
+        pass
 
 
 def _type_expr(schema: dict[str, Any]) -> str:
@@ -160,30 +186,52 @@ def _endpoint() -> str:
     return f"{base}/gradio_api/mcp/"
 
 
+_CONNECT = (
+    "### Connect it to your own AI client\n"
+    "MCP endpoint (keep the trailing slash — without it the server answers a "
+    "307 and some clients drop the request body):\n\n"
+    f"```\n{_endpoint()}\n```\n\n"
+    "Claude web and Claude Desktop: Settings -> Connectors -> Add custom "
+    "connector, paste that URL, leave OAuth empty. Claude Code: "
+    "`claude mcp add --transport http investment-agent <url>`. Clients without "
+    "remote HTTP MCP can proxy with `npx mcp-remote <url>`.\n\n"
+    f"Tools available: **{len(_TOOLS)}** — all read-only except "
+    "`refresh_screening_data`, which rebuilds the screening table from the SEC's "
+    "public archive (rate-limited)."
+)
+
 with gr.Blocks(title="Investment Agent") as demo:
     gr.Markdown(
         "## Investment Agent\n"
-        "US equity research tools served over MCP: SEC financial statements and "
-        "filings, insider trades, executive pay, a filings-based stock screener, "
-        "prices, technicals and portfolio risk.\n\n"
-        "### Connect it\n"
-        "MCP endpoint (keep the trailing slash — without it the server answers a "
-        "307 and some clients drop the request body):\n\n"
-        f"```\n{_endpoint()}\n```\n\n"
-        "Claude web and Claude Desktop: Settings -> Connectors -> Add custom "
-        "connector, paste that URL, leave OAuth empty. Claude Code: "
-        "`claude mcp add --transport http investment-agent <url>`. Clients without "
-        "remote HTTP MCP can proxy with `npx mcp-remote <url>`.\n\n"
-        f"Tools available: **{len(_TOOLS)}** — all read-only except "
-        "`refresh_screening_data`, which rebuilds the screening table from the SEC's "
-        "public archive (rate-limited)."
+        "Research on US-listed stocks from SEC filings and live market data: "
+        "financial statements, valuation, insider trades, executive pay, a "
+        "filings-based stock screener, prices, technicals and portfolio risk."
     )
+    if web_chat is not None:
+        with gr.Tab("Ask the agent"):
+            web_chat.build_chat()
+            gr.Markdown(
+                "Research information, not investment advice. Each question uses a few "
+                "seconds of your free daily Hugging Face GPU time; signing in to "
+                "huggingface.co gives you a larger allowance. Answers come from an "
+                f"open-weight model (`{web_chat.MODEL_ID}`) and can contain mistakes, so "
+                "check figures that matter against the filing named next to them."
+            )
+        with gr.Tab("Connect over MCP"):
+            gr.Markdown(_CONNECT)
+    else:
+        gr.Markdown(_CONNECT)
     for tool in _TOOLS:
         gr.api(
             tool,
             api_name=tool.__name__,
             api_description=tool.__doc__,
-            queue=False,
+            # Queued, because Gradio's MCP shortcut for unqueued endpoints passes a
+            # bare Starlette request, which the ZeroGPU runtime's request hook cannot
+            # read, so every MCP call failed on the Space. The tools are I/O-bound,
+            # so many can run at once.
+            queue=True,
+            concurrency_limit=16,
         )
 
 

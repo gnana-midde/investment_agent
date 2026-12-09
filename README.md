@@ -4,16 +4,24 @@ emoji: 📊
 colorFrom: indigo
 colorTo: blue
 sdk: gradio
-sdk_version: 6.20.0
+sdk_version: 6.33.0
+python_version: "3.12"
 app_file: app.py
 pinned: false
+short_description: Chat + MCP research on US stocks (SEC filings, prices)
+tags:
+  - mcp-server
 ---
 
 # Investment Agent
 
 Research tools for US-listed equities, served over the Model Context Protocol (MCP)
-so Claude or any other MCP client can call them. It also includes a command-line
-research agent built on the Claude Agent SDK.
+so Claude or any other MCP client can call them. The hosted version adds a browser
+chat, where an open-weight model answers questions in plain English by calling the
+same tools. It also includes a command-line research agent built on the Claude
+Agent SDK.
+
+Try it: https://huggingface.co/spaces/Gnana-Midde/investment-agent
 
 The tools use public sources only. Fundamentals, filings, insider trades and
 executive pay come from **SEC EDGAR**. Prices, quote-derived ratios and index levels
@@ -128,15 +136,22 @@ P/E of companies with large insider holdings.
 | `REFRESH_TOKEN` | recommended on a public server | A passphrase that `refresh_screening_data(action="start")` requires, so strangers can't trigger the 1.4 GB download. |
 | `REFRESH_MIN_INTERVAL_HOURS` | no | Minimum time between refreshes. Defaults to 20 hours; the SEC regenerates the archive nightly. |
 | `INVESTMENT_AGENT_MODEL` | no | The model the command-line agent uses. |
+| `INVESTMENT_AGENT_CHAT` | no | `1` turns the browser chat on, `0` turns it off. On by default on a Space and off elsewhere, because it loads a model onto a CUDA GPU (locally it also needs `pip install spaces torch`). |
+| `INVESTMENT_AGENT_CHAT_MODEL` | no | The model the browser chat runs. Defaults to `Qwen/Qwen3-8B`. |
 | `CLAUDE_CLI_PATH` | no | Path to the Claude Code CLI, if it isn't on `PATH`. |
 
 ## Deployment
 
 **Hugging Face Spaces.** The front matter at the top of this README configures a
-Gradio Space, and `app.py` is its entry point. Set `SEC_USER_AGENT` as a Space
-secret. To keep the screening table across restarts, also set `HF_DATA_REPO` and
-`HF_TOKEN`, and set `REFRESH_TOKEN` because the endpoint is public. A free Space
-sleeps when idle, so the first request after a pause can take about a minute.
+Gradio Space, and `app.py` is its entry point. On a free account, pick ZeroGPU
+hardware when you create the Space: it is the only free hardware for a Gradio
+Space, available once the account is 30 days old. The tools themselves don't use
+the GPU; the browser chat runs its model there, and each question draws on the
+visitor's own daily ZeroGPU allowance, not the Space owner's. Set
+`SEC_USER_AGENT` as a Space secret. To keep the screening table across restarts,
+also set `HF_DATA_REPO` and `HF_TOKEN`, and set `REFRESH_TOKEN` because the
+endpoint is public. A free Space sleeps when idle, so the first request after a
+pause can take about a minute.
 
 **Any container host.** `agent/mcp_http.py` is a Streamable-HTTP MCP server with
 optional OAuth 2.1 bearer-token checks:
@@ -152,9 +167,10 @@ authentication, so put it behind your platform's access control.
 ## Project layout
 
 ```
-app.py                  Gradio app and HTTP MCP endpoint
+app.py                  Gradio app: browser chat and HTTP MCP endpoint
 agent/
   tools.py              MCP tool definitions
+  web_chat.py           browser chat: an open-weight model calling the tools
   mcp_server.py         stdio MCP server
   mcp_http.py           Streamable-HTTP MCP server
   chat.py               command-line research agent (Claude Agent SDK)
