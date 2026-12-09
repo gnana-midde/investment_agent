@@ -24,8 +24,14 @@ from .sec import UA, cik, filings
 CACHE = DATA / "sec" / "insider"
 CACHE.mkdir(parents=True, exist_ok=True)
 
-FORM345_URL = ("https://www.sec.gov/files/structureddata/data/"
-               "insider-transactions-data-sets/{yr}q{q}_form345.zip")
+# The SEC publishes these data sets under two directories: 2026Q2 onwards under
+# datastandardsinnovation, earlier quarters under structureddata. Try both.
+FORM345_URLS = (
+    "https://www.sec.gov/files/datastandardsinnovation/data/"
+    "insider-transactions-data-sets/{yr}q{q}_form345.zip",
+    "https://www.sec.gov/files/structureddata/data/"
+    "insider-transactions-data-sets/{yr}q{q}_form345.zip",
+)
 
 # Codes that matter for reading intent. Open-market buys and sells are the signal;
 # option exercises and grants are compensation mechanics and are labelled as such
@@ -41,11 +47,15 @@ def quarter_zip(year: int, quarter: int) -> zipfile.ZipFile | None:
     """Download (and cache) one quarterly Forms 3/4/5 data set."""
     p = CACHE / f"{year}q{quarter}_form345.zip"
     if not p.exists():
-        try:
-            r = requests.get(FORM345_URL.format(yr=year, q=quarter), headers=UA, timeout=180)
-            r.raise_for_status()
+        for url in FORM345_URLS:
+            try:
+                r = requests.get(url.format(yr=year, q=quarter), headers=UA, timeout=180)
+                r.raise_for_status()
+            except Exception:
+                continue
             p.write_bytes(r.content)
-        except Exception:
+            break
+        else:
             return None
     try:
         return zipfile.ZipFile(p)
